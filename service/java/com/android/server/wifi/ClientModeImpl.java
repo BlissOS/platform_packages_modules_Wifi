@@ -4109,6 +4109,8 @@ public class ClientModeImpl extends StateMachine implements ClientMode {
 
         boolean isAssociationRejection = level2FailureCode
                 == WifiMetrics.ConnectionEvent.FAILURE_ASSOCIATION_REJECTION;
+        boolean isAssociationTimedOut = level2FailureCode
+                == WifiMetrics.ConnectionEvent.FAILURE_ASSOCIATION_TIMED_OUT;
         boolean isAuthenticationFailure = level2FailureCode
                 == WifiMetrics.ConnectionEvent.FAILURE_AUTHENTICATION_FAILURE
                 && level2FailureReason != WifiMetricsProto.ConnectionEvent.AUTH_FAILURE_WRONG_PSWD;
@@ -4117,6 +4119,13 @@ public class ClientModeImpl extends StateMachine implements ClientMode {
                 && isPrimary()) {
             mConnectionFailureNotifier
                     .showFailedToConnectDueToNoRandomizedMacSupportNotification(mTargetNetworkId);
+        }
+        // Settings cannot pick WPA2 vs WPA3; on SAE failure against a PSK-capable BSS, disable
+        // SAE temporarily so the next selection attempt uses WPA2-PSK.
+        if ((isAssociationRejection || isAssociationTimedOut || isAuthenticationFailure)
+                && mWifiConfigManager.maybeFallbackFromSaeToPskAfterFailure(
+                        configuration.networkId)) {
+            mWifiBlocklistMonitor.clearBssidBlocklistForSsid(configuration.SSID);
         }
 
         ScanResult candidate = configuration.getNetworkSelectionStatus().getCandidate();

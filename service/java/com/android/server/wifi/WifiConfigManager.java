@@ -66,6 +66,7 @@ import android.util.ArraySet;
 import android.util.LocalLog;
 import android.util.Log;
 import android.util.Pair;
+import android.util.SparseArray;
 
 import androidx.annotation.Keep;
 
@@ -148,6 +149,19 @@ public class WifiConfigManager {
                     }
                 }
             };
+
+    /**
+     * How long SAE stays disabled after a detected WPA3 failure when falling back to WPA2-PSK.
+     * Long enough to avoid flapping on broken SAE APs, short enough to retry WPA3 later.
+     */
+    @VisibleForTesting
+    public static final long SAE_TO_PSK_FALLBACK_DISABLE_DURATION_MS = 4 * 60 * 60 * 1000L;
+    /** Alarm tag prefix for re-enabling SAE after PSK fallback. */
+    @VisibleForTesting
+    public static final String SAE_FALLBACK_REENABLE_ALARM_TAG = "SaeToPskFallbackReenable";
+    /** Pending SAE re-enable alarms keyed by networkId. */
+    private final SparseArray<AlarmManager.OnAlarmListener> mSaeFallbackReenableListeners =
+            new SparseArray<>();
 
     /**
      * Interface for other modules to listen to the network updated events.
@@ -2133,6 +2147,7 @@ public class WifiConfigManager {
         if (!config.isPasspoint() && !config.fromWifiNetworkSuggestion) {
             removeConnectChoiceFromAllNetworks(config.getProfileKey());
         }
+        cancelSaeFallbackReenable(config.networkId);
         mConfiguredNetworks.remove(config.networkId);
         mScanDetailCaches.remove(config.networkId);
         // Stage the backup of the SettingsProvider package which backs this up.
@@ -4508,6 +4523,146 @@ public class WifiConfigManager {
         }
 
         return true;
+    }
+
+    /**
+     * After a WPA3-SAE connection failure, temporarily disable SAE so network selection can
+     * fall back to WPA2-PSK.
+     *
+     * Settings does not expose a security-type picker for scanned networks, so dual AKM must be
+     * handled in the stack. When the saved network is SAE-only but a PSK or PSK+SAE transition
+     * BSS is in range and a password is present, PSK params are added first.
+     *
+     * Does nothing when PSK was disabled by transition-disable indication (AP requires WPA3),
+     * when no PSK-capable BSS is in range, or when the failed attempt was not using SAE.
+     *
+     * @param networkId network that failed while connecting with SAE.
+     * @return {@code true} if SAE was disabled and PSK is available for a retry.
+     */
+    public boolean maybeFallbackFromSaeToPskAfterFailure(int networkId) {
+        WifiConfiguration config = getInternalConfiguredNetwork(networkId);
+        if (config == null) {
+            return false;
+        }
+
+        SecurityParams saeParams = config.getSecurityParams(SECURITY_TYPE_SAE);
+        if (saeParams == null || !saeParams.isEnabled()) {
+            return false;
+        }
+
+        SecurityParams attempted = config.getNetworkSelectionStatus().getCandidateSecurityParams();
+        if (attempted == null) {
+            attempted = config.getNetworkSelectionStatus().getLastUsedSecurityParams();
+        }
+        if (attempted != null && !attempted.isSecurityType(SECURITY_TYPE_SAE)) {
+            return false;
+        }
+        // No candidate/last-used recorded: only fall back when SAE is the default type.
+        if (attempted == null && !config.getDefaultSecurityParams().isSecurityType(
+                SECURITY_TYPE_SAE)) {
+            return false;
+        }
+
+        ScanRequestProxy scanRequestProxy = mWifiInjector.getScanRequestProxy();
+        if (scanRequestProxy == null) {
+            return false;
+        }
+        boolean pskCapableBssInRange =
+                scanRequestProxy.isWpa2PersonalOnlyNetworkInRange(config.SSID)
+                        || scanRequestProxy.isWpa2Wpa3PersonalTransitionNetworkInRange(config.SSID);
+        if (!pskCapableBssInRange) {
+            localLog("maybeFallbackFromSaeToPskAfterFailure: no PSK-capable BSS in range for "
+                    + config.SSID);
+            return false;
+        }
+
+        WifiConfiguration copy = new WifiConfiguration(config);
+        boolean addedPsk = false;
+        SecurityParams pskParams = config.getSecurityParams(SECURITY_TYPE_PSK);
+        if (pskParams == null) {
+            if (TextUtils.isEmpty(config.preSharedKey)) {
+                localLog("maybeFallbackFromSaeToPskAfterFailure: SAE-only network "
+                        + config.SSID + " has no password to create PSK params");
+                return false;
+            }
+            try {
+                config.addSecurityParams(SECURITY_TYPE_PSK);
+            } catch (IllegalArgumentException e) {
+                Log.e(TAG, "Failed to add PSK params for SAE fallback on " + config.SSID, e);
+                return false;
+            }
+            pskParams = config.getSecurityParams(SECURITY_TYPE_PSK);
+            addedPsk = true;
+        } else if (!pskParams.isEnabled()) {
+            // Transition Disable Indication already removed WPA2; do not override AP policy.
+            localLog("maybeFallbackFromSaeToPskAfterFailure: PSK disabled (TDI) for "
+                    + config.SSID);
+            return false;
+        }
+
+        config.setSecurityParamsEnabled(SECURITY_TYPE_SAE, false);
+        config.getNetworkSelectionStatus().setCandidateSecurityParams(
+                new SecurityParams(pskParams));
+        // Keep the network selectable so PSK can be tried immediately.
+        updateNetworkSelectionStatus(config, NetworkSelectionStatus.DISABLED_NONE);
+        scheduleSaeFallbackReenable(networkId);
+        saveToStore();
+
+        for (OnNetworkUpdateListener listener : mListeners) {
+            listener.onSecurityParamsUpdate(copy, config.getSecurityParamsList());
+        }
+
+        localLog("maybeFallbackFromSaeToPskAfterFailure: disabled SAE"
+                + (addedPsk ? " (added PSK)" : "")
+                + " for netId=" + networkId
+                + " SSID=" + config.SSID);
+        Log.i(TAG, "Falling back from WPA3-SAE to WPA2-PSK for " + config.getPrintableSsid());
+        return true;
+    }
+
+    private void scheduleSaeFallbackReenable(int networkId) {
+        cancelSaeFallbackReenable(networkId);
+        AlarmManager.OnAlarmListener listener = () -> {
+            mSaeFallbackReenableListeners.remove(networkId);
+            reenableSaeAfterPskFallback(networkId);
+        };
+        mSaeFallbackReenableListeners.put(networkId, listener);
+        mAlarmManager.set(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP,
+                mClock.getElapsedSinceBootMillis() + SAE_TO_PSK_FALLBACK_DISABLE_DURATION_MS,
+                SAE_FALLBACK_REENABLE_ALARM_TAG + ":" + networkId,
+                listener,
+                mHandler);
+    }
+
+    private void cancelSaeFallbackReenable(int networkId) {
+        AlarmManager.OnAlarmListener listener = mSaeFallbackReenableListeners.get(networkId);
+        if (listener == null) {
+            return;
+        }
+        mAlarmManager.cancel(listener);
+        mSaeFallbackReenableListeners.remove(networkId);
+    }
+
+    private void reenableSaeAfterPskFallback(int networkId) {
+        WifiConfiguration config = getInternalConfiguredNetwork(networkId);
+        if (config == null) {
+            return;
+        }
+        SecurityParams saeParams = config.getSecurityParams(SECURITY_TYPE_SAE);
+        if (saeParams == null || saeParams.isEnabled()) {
+            return;
+        }
+        WifiConfiguration copy = new WifiConfiguration(config);
+        config.setSecurityParamsEnabled(SECURITY_TYPE_SAE, true);
+        saveToStore();
+        for (OnNetworkUpdateListener listener : mListeners) {
+            listener.onSecurityParamsUpdate(copy, config.getSecurityParamsList());
+        }
+        localLog("reenableSaeAfterPskFallback: re-enabled SAE for netId=" + networkId
+                + " SSID=" + config.SSID);
+        Log.i(TAG, "Re-enabled WPA3-SAE after PSK fallback window for "
+                + config.getPrintableSsid());
     }
 
     /**

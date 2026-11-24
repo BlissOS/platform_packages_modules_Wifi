@@ -215,6 +215,7 @@ public class WifiConfigManagerTest extends WifiBaseTest {
     @Mock private WifiGlobals mWifiGlobals;
     @Mock private BuildProperties mBuildProperties;
     @Mock private SsidTranslator mSsidTranslator;
+    @Mock private ScanRequestProxy mScanRequestProxy;
     private LruConnectionTracker mLruConnectionTracker;
 
     private MockResources mResources;
@@ -372,6 +373,7 @@ public class WifiConfigManagerTest extends WifiBaseTest {
         when(mWifiInjector.getActiveModeWarden()).thenReturn(mActiveModeWarden);
         when(mWifiInjector.getWifiGlobals()).thenReturn(mWifiGlobals);
         when(mWifiInjector.getSsidTranslator()).thenReturn(mSsidTranslator);
+        when(mWifiInjector.getScanRequestProxy()).thenReturn(mScanRequestProxy);
         when(mActiveModeWarden.getPrimaryClientModeManager()).thenReturn(mPrimaryClientModeManager);
         when(mPrimaryClientModeManager.getSupportedFeaturesBitSet()).thenReturn(
                 createCapabilityBitset(
@@ -7348,6 +7350,76 @@ public class WifiConfigManagerTest extends WifiBaseTest {
                 WifiConfigurationTestUtil.createPskNetwork(),
                 SECURITY_TYPE_PSK,
                 WifiMonitor.TDI_USE_WPA3_PERSONAL);
+    }
+
+    /**
+     * On SAE failure against a PSK+SAE transition BSS, disable SAE so WPA2-PSK can be tried.
+     */
+    @Test
+    public void testMaybeFallbackFromSaeToPskAfterFailureDisablesSae() {
+        WifiConfiguration testNetwork = WifiConfigurationTestUtil.createPskSaeNetwork();
+        NetworkUpdateResult result = verifyAddNetworkToWifiConfigManager(testNetwork);
+        int networkId = result.getNetworkId();
+        mWifiConfigManager.setNetworkCandidateScanResult(networkId, mock(ScanResult.class), 0,
+                SecurityParams.createSecurityParamsBySecurityType(SECURITY_TYPE_SAE));
+        when(mScanRequestProxy.isWpa2PersonalOnlyNetworkInRange(testNetwork.SSID))
+                .thenReturn(false);
+        when(mScanRequestProxy.isWpa2Wpa3PersonalTransitionNetworkInRange(testNetwork.SSID))
+                .thenReturn(true);
+        mWifiConfigManager.addOnNetworkUpdateListener(mListener);
+
+        assertTrue(mWifiConfigManager.maybeFallbackFromSaeToPskAfterFailure(networkId));
+
+        WifiConfiguration after = mWifiConfigManager.getConfiguredNetwork(networkId);
+        assertFalse(after.getSecurityParams(SECURITY_TYPE_SAE).isEnabled());
+        assertTrue(after.getSecurityParams(SECURITY_TYPE_PSK).isEnabled());
+        assertEquals(SECURITY_TYPE_PSK,
+                after.getNetworkSelectionStatus().getCandidateSecurityParams().getSecurityType());
+        verify(mListener).onSecurityParamsUpdate(any(), eq(after.getSecurityParamsList()));
+    }
+
+    /**
+     * SAE-only saved networks gain PSK params on failure when a transition BSS is in range.
+     */
+    @Test
+    public void testMaybeFallbackFromSaeToPskAfterFailureAddsPskForSaeOnly() {
+        WifiConfiguration testNetwork = WifiConfigurationTestUtil.createSaeNetwork();
+        NetworkUpdateResult result = verifyAddNetworkToWifiConfigManager(testNetwork);
+        int networkId = result.getNetworkId();
+        mWifiConfigManager.setNetworkCandidateScanResult(networkId, mock(ScanResult.class), 0,
+                SecurityParams.createSecurityParamsBySecurityType(SECURITY_TYPE_SAE));
+        when(mScanRequestProxy.isWpa2PersonalOnlyNetworkInRange(testNetwork.SSID))
+                .thenReturn(false);
+        when(mScanRequestProxy.isWpa2Wpa3PersonalTransitionNetworkInRange(testNetwork.SSID))
+                .thenReturn(true);
+
+        assertTrue(mWifiConfigManager.maybeFallbackFromSaeToPskAfterFailure(networkId));
+
+        WifiConfiguration after = mWifiConfigManager.getConfiguredNetwork(networkId);
+        assertNotNull(after.getSecurityParams(SECURITY_TYPE_PSK));
+        assertTrue(after.getSecurityParams(SECURITY_TYPE_PSK).isEnabled());
+        assertFalse(after.getSecurityParams(SECURITY_TYPE_SAE).isEnabled());
+    }
+
+    /**
+     * Do not fall back when no PSK-capable BSS is visible.
+     */
+    @Test
+    public void testMaybeFallbackFromSaeToPskAfterFailureNoPskBss() {
+        WifiConfiguration testNetwork = WifiConfigurationTestUtil.createPskSaeNetwork();
+        NetworkUpdateResult result = verifyAddNetworkToWifiConfigManager(testNetwork);
+        int networkId = result.getNetworkId();
+        mWifiConfigManager.setNetworkCandidateScanResult(networkId, mock(ScanResult.class), 0,
+                SecurityParams.createSecurityParamsBySecurityType(SECURITY_TYPE_SAE));
+        when(mScanRequestProxy.isWpa2PersonalOnlyNetworkInRange(testNetwork.SSID))
+                .thenReturn(false);
+        when(mScanRequestProxy.isWpa2Wpa3PersonalTransitionNetworkInRange(testNetwork.SSID))
+                .thenReturn(false);
+
+        assertFalse(mWifiConfigManager.maybeFallbackFromSaeToPskAfterFailure(networkId));
+
+        WifiConfiguration after = mWifiConfigManager.getConfiguredNetwork(networkId);
+        assertTrue(after.getSecurityParams(SECURITY_TYPE_SAE).isEnabled());
     }
 
     /**
