@@ -4120,11 +4120,19 @@ public class ClientModeImpl extends StateMachine implements ClientMode {
             mConnectionFailureNotifier
                     .showFailedToConnectDueToNoRandomizedMacSupportNotification(mTargetNetworkId);
         }
-        // Settings cannot pick WPA2 vs WPA3; on SAE failure against a PSK-capable BSS, disable
-        // SAE temporarily so the next selection attempt uses WPA2-PSK.
-        if ((isAssociationRejection || isAssociationTimedOut || isAuthenticationFailure)
+        // Status 31 (ROBUST_MGMT_FRAME_POLICY_VIOLATION) is a PMF mismatch. Falling back to
+        // WPA2-PSK without PMF fails the same way on WPA2/WPA3 transition APs (Odido, etc.);
+        // escalate to SAE with RequirePMF instead.
+        if (isAssociationRejection
+                && statusCode == StaIfaceStatusCode.ROBUST_MGMT_FRAME_POLICY_VIOLATION
+                && mWifiConfigManager.maybeRecoverFromPmfAssocReject(configuration.networkId)) {
+            mWifiBlocklistMonitor.clearBssidBlocklistForSsid(configuration.SSID);
+        } else if ((isAssociationRejection || isAssociationTimedOut || isAuthenticationFailure)
+                && statusCode != StaIfaceStatusCode.ROBUST_MGMT_FRAME_POLICY_VIOLATION
                 && mWifiConfigManager.maybeFallbackFromSaeToPskAfterFailure(
                         configuration.networkId)) {
+            // Settings cannot pick WPA2 vs WPA3; on non-PMF SAE failure against a PSK-capable
+            // BSS, disable SAE temporarily so the next selection attempt uses WPA2-PSK.
             mWifiBlocklistMonitor.clearBssidBlocklistForSsid(configuration.SSID);
         }
 

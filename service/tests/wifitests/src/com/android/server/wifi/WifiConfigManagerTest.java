@@ -7423,6 +7423,53 @@ public class WifiConfigManagerTest extends WifiBaseTest {
     }
 
     /**
+     * Status 31 (PMF policy) on a PSK config escalates to SAE with RequirePMF instead of
+     * leaving the network on non-PMF WPA2.
+     */
+    @Test
+    public void testMaybeRecoverFromPmfAssocRejectEscalatesPskToSaeWithPmf() {
+        WifiConfiguration testNetwork = WifiConfigurationTestUtil.createPskNetwork();
+        NetworkUpdateResult result = verifyAddNetworkToWifiConfigManager(testNetwork);
+        int networkId = result.getNetworkId();
+        mWifiConfigManager.addOnNetworkUpdateListener(mListener);
+
+        assertTrue(mWifiConfigManager.maybeRecoverFromPmfAssocReject(networkId));
+
+        WifiConfiguration after = mWifiConfigManager.getConfiguredNetwork(networkId);
+        assertNotNull(after.getSecurityParams(SECURITY_TYPE_SAE));
+        assertTrue(after.getSecurityParams(SECURITY_TYPE_SAE).isEnabled());
+        assertTrue(after.getSecurityParams(SECURITY_TYPE_SAE).isRequirePmf());
+        assertTrue(after.requirePmf);
+        assertFalse(after.getSecurityParams(SECURITY_TYPE_SAE).isAddedByAutoUpgrade());
+        assertEquals(SECURITY_TYPE_SAE,
+                after.getNetworkSelectionStatus().getCandidateSecurityParams().getSecurityType());
+        verify(mListener).onSecurityParamsUpdate(any(), eq(after.getSecurityParamsList()));
+    }
+
+    /**
+     * Status 31 after SAE→PSK fallback re-enables SAE with RequirePMF (cancels the fallback).
+     */
+    @Test
+    public void testMaybeRecoverFromPmfAssocRejectReenablesSaeAfterFallback() {
+        WifiConfiguration testNetwork = WifiConfigurationTestUtil.createPskSaeNetwork();
+        NetworkUpdateResult result = verifyAddNetworkToWifiConfigManager(testNetwork);
+        int networkId = result.getNetworkId();
+        mWifiConfigManager.setNetworkCandidateScanResult(networkId, mock(ScanResult.class), 0,
+                SecurityParams.createSecurityParamsBySecurityType(SECURITY_TYPE_SAE));
+        when(mScanRequestProxy.isWpa2Wpa3PersonalTransitionNetworkInRange(testNetwork.SSID))
+                .thenReturn(true);
+        assertTrue(mWifiConfigManager.maybeFallbackFromSaeToPskAfterFailure(networkId));
+        assertFalse(mWifiConfigManager.getConfiguredNetwork(networkId)
+                .getSecurityParams(SECURITY_TYPE_SAE).isEnabled());
+
+        assertTrue(mWifiConfigManager.maybeRecoverFromPmfAssocReject(networkId));
+
+        WifiConfiguration after = mWifiConfigManager.getConfiguredNetwork(networkId);
+        assertTrue(after.getSecurityParams(SECURITY_TYPE_SAE).isEnabled());
+        assertTrue(after.getSecurityParams(SECURITY_TYPE_SAE).isRequirePmf());
+    }
+
+    /**
      * Verify Transition Disable Indication for WPA2/WPA3 Enterprise configuration.
      */
     @Test

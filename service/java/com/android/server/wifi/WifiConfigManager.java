@@ -4526,6 +4526,74 @@ public class WifiConfigManager {
     }
 
     /**
+     * After association rejection status 31 (ROBUST_MGMT_FRAME_POLICY_VIOLATION), prefer
+     * WPA3-SAE with RequirePMF so the next attempt matches APs that reject non-PMF / wrong-PMF
+     * associates on WPA2/WPA3 transition BSSs.
+     *
+     * The SAE→PSK fallback must not run for status 31: WPA2-PSK without PMF fails the same way.
+     *
+     * @param networkId network that failed with a PMF policy violation.
+     * @return {@code true} if the config was updated to SAE+PMF for a retry.
+     */
+    public boolean maybeRecoverFromPmfAssocReject(int networkId) {
+        WifiConfiguration config = getInternalConfiguredNetwork(networkId);
+        if (config == null) {
+            return false;
+        }
+        if (TextUtils.isEmpty(config.preSharedKey)) {
+            localLog("maybeRecoverFromPmfAssocReject: no password for " + config.SSID);
+            return false;
+        }
+        boolean saeSupported = mWifiInjector.getActiveModeWarden()
+                .getPrimaryClientModeManager().getSupportedFeaturesBitSet()
+                .get(WIFI_FEATURE_WPA3_SAE);
+        if (!saeSupported) {
+            localLog("maybeRecoverFromPmfAssocReject: device lacks WPA3-SAE for " + config.SSID);
+            return false;
+        }
+
+        WifiConfiguration copy = new WifiConfiguration(config);
+        SecurityParams saeParams = config.getSecurityParams(SECURITY_TYPE_SAE);
+        boolean addedSae = false;
+        if (saeParams == null) {
+            try {
+                config.addSecurityParams(SECURITY_TYPE_SAE);
+            } catch (IllegalArgumentException e) {
+                Log.e(TAG, "Failed to add SAE params after PMF reject on " + config.SSID, e);
+                return false;
+            }
+            saeParams = config.getSecurityParams(SECURITY_TYPE_SAE);
+            addedSae = true;
+        }
+        if (saeParams == null) {
+            return false;
+        }
+
+        cancelSaeFallbackReenable(networkId);
+        config.setSecurityParamsEnabled(SECURITY_TYPE_SAE, true);
+        saeParams.setRequirePmf(true);
+        // Clear auto-upgrade so transition-mode logic does not clear RequirePMF again.
+        config.setSecurityParamsIsAddedByAutoUpgrade(SECURITY_TYPE_SAE, false);
+        config.requirePmf = true;
+        config.getNetworkSelectionStatus().setCandidateSecurityParams(
+                new SecurityParams(saeParams));
+        updateNetworkSelectionStatus(config, NetworkSelectionStatus.DISABLED_NONE);
+        saveToStore();
+
+        for (OnNetworkUpdateListener listener : mListeners) {
+            listener.onSecurityParamsUpdate(copy, config.getSecurityParamsList());
+        }
+
+        localLog("maybeRecoverFromPmfAssocReject: SAE+RequirePMF"
+                + (addedSae ? " (added SAE)" : "")
+                + " for netId=" + networkId
+                + " SSID=" + config.SSID);
+        Log.i(TAG, "Recovering from PMF assoc reject (status 31) with WPA3-SAE+PMF for "
+                + config.getPrintableSsid());
+        return true;
+    }
+
+    /**
      * After a WPA3-SAE connection failure, temporarily disable SAE so network selection can
      * fall back to WPA2-PSK.
      *
